@@ -5,6 +5,7 @@ import plotly.graph_objects as go
 from datetime import datetime, date
 import json
 import os
+import io
 
 # ─── CONFIG ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -29,7 +30,7 @@ def load_saved_data():
     return seg, cal
 
 def save_data(seg, cal):
-    seg.to_json(DATA_FILE, force_ascii=False)
+    seg.to_json(DATA_FILE, force_ascii=False, date_format="iso", date_unit="s")
     if cal is not None:
         cal.to_json(DATA_CAL_FILE, force_ascii=False)
 
@@ -74,7 +75,10 @@ def ensure_dates(df):
     """Ensure all FECHA columns are proper datetime after loading from JSON"""
     date_cols = [c for c in df.columns if "FECHA" in c.upper()]
     for c in date_cols:
-        df[c] = pd.to_datetime(df[c], errors="coerce")
+        df[c] = pd.to_datetime(df[c], errors="coerce", utc=True)
+        # Remove timezone info to keep naive timestamps
+        if df[c].dt.tz is not None:
+            df[c] = df[c].dt.tz_localize(None)
     return df
 
 def get_empresa(row):
@@ -114,9 +118,16 @@ STAGE_COLORS = {"Pendiente":"#94a3b8","Asignado":"#0d7377","Visitado":"#185fa5",
                 "Remitido a cliente":"#3b82f6","Aprobado cliente":"#059669"}
 
 def days_between(a, b):
-    if pd.isna(a) or pd.isna(b): return None
     try:
-        return (pd.Timestamp(b) - pd.Timestamp(a)).days
+        ta = pd.Timestamp(a)
+        tb = pd.Timestamp(b)
+        if pd.isna(ta) or pd.isna(tb):
+            return None
+        d = (tb - ta).days
+        # Solo descartar si es negativo o absurdamente grande (>3 años)
+        if d < 0 or d > 1095:
+            return None
+        return d
     except:
         return None
 
@@ -160,6 +171,89 @@ with st.sidebar:
 
     # Filters
     st.markdown("**Filtros**")
+
+# PDF generation function
+def generate_pdf(dff, cal_df, f_emp, f_rev):
+    from reportlab.lib.pagesizes import A4, landscape
+    from reportlab.lib import colors
+    from reportlab.lib.units import mm
+    from reportlab.platypus import SimpleDocTemplate, Table, TableStyle, Paragraph, Spacer
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(buf, pagesize=landscape(A4), topMargin=15*mm, bottomMargin=10*mm, leftMargin=10*mm, rightMargin=10*mm)
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle('Title2', parent=styles['Heading1'], fontSize=14, textColor=colors.HexColor("#0f2b46"))
+    sub_style = ParagraphStyle('Sub2', parent=styles['Normal'], fontSize=8, textColor=colors.gray)
+    cell_style = ParagraphStyle('Cell', parent=styles['Normal'], fontSize=7, leading=9)
+    elements = []
+
+    # Header
+    elements.append(Paragraph("Activos por Colombia S.A.S. — Cuadro de Control Gestión de Avalúos", title_style))
+    filtro_txt = f"Filtros: Avaluador={f_emp}, Revisor={f_rev} | Fecha: {date.today().strftime('%d/%m/%Y')} | {len(dff)} registros"
+    elements.append(Paragraph(filtro_txt, sub_style))
+    elements.append(Spacer(1, 6*mm))
+
+    # KPIs
+    today_ts = pd.Timestamp.now()
+    total = len(dff)
+    ent = dff["FECHA DE ENTREGA AVALUO A APC"].notna().sum() if "FECHA DE ENTREGA AVALUO A APC" in dff.columns else 0
+    apr = dff["FECHA DE APROBACIÓN"].notna().sum() if "FECHA DE APROBACIÓN" in dff.columns else 0
+    pe = ((dff["FECHA DE VISITA"].notna()) & (dff["FECHA DE ENTREGA AVALUO A APC"].isna())).sum() if "FECHA DE VISITA" in dff.columns else 0
+    kpi_data = [["Total","Entregados","Aprobados","Pend. Entrega"],[str(total),str(ent),str(apr),str(pe)]]
+    t = Table(kpi_data, colWidths=[60*mm]*4)
+    t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor("#0f2b46")),('TEXTCOLOR',(0,0),(-1,0),colors.white),
+                           ('FONTSIZE',(0,0),(-1,-1),9),('ALIGN',(0,0),(-1,-1),'CENTER'),('GRID',(0,0),(-1,-1),0.5,colors.lightgrey)]))
+    elements.append(t)
+    elements.append(Spacer(1, 6*mm))
+
+    # Detail table
+    elements.append(Paragraph("Detalle de Avalúos", ParagraphStyle('H2', parent=styles['Heading2'], fontSize=11)))
+    headers = ["FMI","Código","Avaluador","Revisor","Etapa","Asig. APC","Visita","Entrega","Rev. Calidad","Estado","Comité","Aprobación","Días"]
+    rows = [headers]
+    for _, r in dff.iterrows():
+        ini = get_inicio(r)
+        fin = r.get("FECHA DE APROBACIÓN", pd.NaT)
+        d = days_between(ini, fin if pd.notna(fin) else today_ts)
+        rows.append([
+            str(r.get("FMI","")).strip()[:15], str(r.get("CODIGO CLIENTE","")).strip()[:15],
+            get_empresa(r)[:15], get_revisor(r)[:15], get_stage(r)[:15],
+            safe_date_str(ini), safe_date_str(r.get("FECHA DE VISITA")),
+            safe_date_str(r.get("FECHA DE ENTREGA AVALUO A APC")),
+            safe_date_str(r.get("FECHA REVISION DE CALIDAD")),
+            str(r.get("ESTADO REVISION",""))[:10] if pd.notna(r.get("ESTADO REVISION")) else "-",
+            str(r.get("ESTADO COMITÉ",""))[:15] if pd.notna(r.get("ESTADO COMITÉ")) else "-",
+            safe_date_str(r.get("FECHA DE APROBACIÓN")),
+            f"{d}d" if d is not None else "-"
+        ])
+    cw = [20*mm,20*mm,20*mm,18*mm,18*mm,18*mm,18*mm,18*mm,18*mm,14*mm,18*mm,18*mm,12*mm]
+    t2 = Table(rows, colWidths=cw, repeatRows=1)
+    t2.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor("#0f2b46")),('TEXTCOLOR',(0,0),(-1,0),colors.white),
+                            ('FONTSIZE',(0,0),(-1,-1),6.5),('FONTSIZE',(0,0),(-1,0),7),('ALIGN',(0,0),(-1,-1),'CENTER'),
+                            ('GRID',(0,0),(-1,-1),0.3,colors.lightgrey),('ROWBACKGROUNDS',(0,1),(-1,-1),[colors.white,colors.HexColor("#f8fafc")])]))
+    elements.append(t2)
+
+    # Calidad page
+    if cal_df is not None:
+        elements.append(Spacer(1, 8*mm))
+        elements.append(Paragraph("Calidad por Avaluador", ParagraphStyle('H2', parent=styles['Heading2'], fontSize=11)))
+        fmis_f = set(dff["FMI"].astype(str).str.strip())
+        cal_f = cal_df[cal_df["FMI"].astype(str).str.strip().isin(fmis_f)]
+        cal_eval = cal_f[cal_f["CALIFICACION GENERAL INFORME"].notna()]
+        if len(cal_eval):
+            cal_rows = [["Avaluador","Evaluados","Forma","Fondo","General"]]
+            for emp_name, grp in cal_eval.groupby(cal_eval["AVALUADOR ASIGNADO"].str.strip()):
+                cal_rows.append([emp_name, str(len(grp)),
+                    f"{round(grp['TOTAL FORMA'].mean()*100)}%", f"{round(grp['TOTAL FONDO'].mean()*100)}%",
+                    f"{round(grp['CALIFICACION GENERAL INFORME'].mean()*100)}%"])
+            t3 = Table(cal_rows, colWidths=[50*mm,25*mm,25*mm,25*mm,25*mm])
+            t3.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor("#0d7377")),('TEXTCOLOR',(0,0),(-1,0),colors.white),
+                                    ('FONTSIZE',(0,0),(-1,-1),8),('ALIGN',(0,0),(-1,-1),'CENTER'),('GRID',(0,0),(-1,-1),0.3,colors.lightgrey)]))
+            elements.append(t3)
+
+    doc.build(elements)
+    buf.seek(0)
+    return buf
 
 # Use saved data or show message
 if seg_saved is not None:
@@ -205,6 +299,14 @@ if f_hasta:
     dff = dff[dff["_inicio"].notna() & (dff["_inicio"] <= pd.Timestamp(f_hasta))]
 
 # ─── TABS ────────────────────────────────────────────────────────────────
+# PDF download button
+col_pdf, col_space = st.columns([1, 5])
+with col_pdf:
+    if st.button("📄 Descargar PDF"):
+        with st.spinner("Generando PDF..."):
+            pdf_buf = generate_pdf(dff, cal_df, f_emp, f_rev)
+            st.download_button("⬇️ Descargar", data=pdf_buf, file_name=f"Cuadro_Control_Avaluos_{date.today().isoformat()}.pdf", mime="application/pdf")
+
 tab1, tab2, tab3, tab4, tab5 = st.tabs(["📊 Panel General", "🔄 Pipeline", "⏱️ Tiempos", "✅ Calidad", "📋 Detalle"])
 
 today = pd.Timestamp.now()
