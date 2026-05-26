@@ -23,6 +23,7 @@ def load_saved_data():
     seg, cal = None, None
     if os.path.exists(DATA_FILE):
         seg = pd.read_json(DATA_FILE)
+        seg = ensure_dates(seg)
     if os.path.exists(DATA_CAL_FILE):
         cal = pd.read_json(DATA_CAL_FILE)
     return seg, cal
@@ -56,6 +57,25 @@ def parse_excel(file):
         cal = cal[cal["FMI"].notna() & (cal["FMI"].astype(str).str.strip() != "")]
         cal["FMI"] = cal["FMI"].astype(str).str.strip()
     return seg, cal
+
+def safe_date_str(val):
+    """Safely format any date value to YYYY-MM-DD string"""
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return "-"
+    try:
+        ts = pd.Timestamp(val)
+        if pd.isna(ts):
+            return "-"
+        return ts.strftime('%Y-%m-%d')
+    except:
+        return "-"
+
+def ensure_dates(df):
+    """Ensure all FECHA columns are proper datetime after loading from JSON"""
+    date_cols = [c for c in df.columns if "FECHA" in c.upper()]
+    for c in date_cols:
+        df[c] = pd.to_datetime(df[c], errors="coerce")
+    return df
 
 def get_empresa(row):
     for col in ["AVALUADOR ASIGNADO", "EMPRESA ASIGNADA"]:
@@ -302,12 +322,12 @@ with tab2:
                     with st.expander("Ver detalle"):
                         ini = get_inicio(r)
                         st.text(f"Cliente: {r.get('CODIGO CLIENTE','')}")
-                        st.text(f"Asig. APC: {ini.strftime('%Y-%m-%d') if pd.notna(ini) else '-'}")
-                        st.text(f"Visita: {r['FECHA DE VISITA'].strftime('%Y-%m-%d') if pd.notna(r.get('FECHA DE VISITA')) else '-'}")
-                        st.text(f"Entrega: {r['FECHA DE ENTREGA AVALUO A APC'].strftime('%Y-%m-%d') if pd.notna(r.get('FECHA DE ENTREGA AVALUO A APC')) else '-'}")
+                        st.text(f"Asig. APC: {safe_date_str(ini)}")
+                        st.text(f"Visita: {safe_date_str(r.get('FECHA DE VISITA'))}")
+                        st.text(f"Entrega: {safe_date_str(r.get('FECHA DE ENTREGA AVALUO A APC'))}")
                         st.text(f"Calidad: {r.get('ESTADO REVISION','-')}")
                         st.text(f"Comité: {r.get('ESTADO COMITÉ','-')}")
-                        st.text(f"Aprobación: {r['FECHA DE APROBACIÓN'].strftime('%Y-%m-%d') if pd.notna(r.get('FECHA DE APROBACIÓN')) else '-'}")
+                        st.text(f"Aprobación: {safe_date_str(r.get('FECHA DE APROBACIÓN'))}")
 
 # ═══════════════════════════════════════════════════════════════════════
 # TAB 3: TIEMPOS
@@ -473,13 +493,13 @@ with tab5:
             "Avaluador": get_empresa(r),
             "Revisor": get_revisor(r),
             "Etapa": get_stage(r),
-            "Asig. APC": ini.strftime("%Y-%m-%d") if pd.notna(ini) else "-",
-            "Visita": r["FECHA DE VISITA"].strftime("%Y-%m-%d") if pd.notna(r.get("FECHA DE VISITA")) else "-",
-            "Entrega": r["FECHA DE ENTREGA AVALUO A APC"].strftime("%Y-%m-%d") if pd.notna(r.get("FECHA DE ENTREGA AVALUO A APC")) else "-",
-            "Rev. calidad": r["FECHA REVISION DE CALIDAD"].strftime("%Y-%m-%d") if pd.notna(r.get("FECHA REVISION DE CALIDAD")) else "-",
+            "Asig. APC": safe_date_str(ini),
+            "Visita": safe_date_str(r.get("FECHA DE VISITA")),
+            "Entrega": safe_date_str(r.get("FECHA DE ENTREGA AVALUO A APC")),
+            "Rev. calidad": safe_date_str(r.get("FECHA REVISION DE CALIDAD")),
             "Estado rev.": str(r.get("ESTADO REVISION","")) if pd.notna(r.get("ESTADO REVISION")) else "-",
             "Comité": str(r.get("ESTADO COMITÉ","")) if pd.notna(r.get("ESTADO COMITÉ")) else "-",
-            "Aprobación": r["FECHA DE APROBACIÓN"].strftime("%Y-%m-%d") if pd.notna(r.get("FECHA DE APROBACIÓN")) else "-",
+            "Aprobación": safe_date_str(r.get("FECHA DE APROBACIÓN")),
             "Días": d if d is not None else "-"
         })
     st.dataframe(pd.DataFrame(detail_data), use_container_width=True, hide_index=True)
